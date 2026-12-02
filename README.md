@@ -1,31 +1,40 @@
 # NSU Course Planner MCP Server
 
-Model Context Protocol (MCP) server for North South University (NSU) course advising, schedule planning, and conflict detection.
+Model Context Protocol (MCP) server and REST API for North South University (NSU) course advising, schedule planning, and conflict detection — backed directly by live course catalog data in Supabase (`public.courses_list`).
 
 ## Features
-- **Deterministic Time Solver**: Accurate conflict detection for lectures & labs (ST, MW, RA, and single days).
-- **Multi-Semester History**: Search current advising catalogs or query archived past semesters to replicate routines.
-- **Preferences Engine**: Filter by preferred faculties, avoid early morning or late evening classes, and minimize total class days per week.
-- **Server-Sent Events (SSE)**: Ready for Gemini App, Claude Desktop, and Antigravity IDE.
-- **100% Free Deployment**: Ready to deploy directly to Vercel Serverless.
+- **Live Supabase Catalog**: Queries indexed course offerings in Postgres (`public.courses_list`) and auto-detects the active semester via `get_semesters()`. Adding a new semester to Supabase updates the server automatically with no redeploys.
+- **SQL-Level Filtering**: Pushes course code, faculty, day pattern, open-seat, curriculum-relevance (`is_relevant`), and early/late time-window filters down to Postgres.
+- **Deterministic Time Solver**: Uses pre-parsed `start_time`/`end_time` columns (with string fallback for `TBA`) for conflict detection and backtracking routine optimization.
+- **Preferences Engine**: Filter by preferred faculties, open seats, early/late class avoidance, max class days per week, and max final exams per day.
+- **Multi-Transport**: Supports Streamable HTTP (`/mcp`), Server-Sent Events (`/sse`), stdio (`dist/stdio.js`), and OpenAPI 3.1 REST endpoints (`/api/*`).
 
 ## MCP Tools Exposed
-1. `list_semesters`: Discover all available active and historical semester catalogs.
-2. `search_courses`: Search sections by course code, faculty initials, days, or available seats.
+1. `list_semesters`: Discover all available active and historical semester catalogs from Supabase.
+2. `search_courses`: Search sections by course code, faculty initials, days, open seats (`hasSeatsOnly`), or curriculum relevance (`relevantOnly`).
 3. `check_conflicts`: Verify if a list of course sections clash in time.
-4. `generate_routines`: Generate optimal, clash-free routine combinations for target courses.
+4. `generate_routines`: Generate optimal, clash-free routine combinations for target courses (with `hasSeatsOnly`, `maxDays`, `maxFinalsPerDay`, `noEarlyClasses`, `noLateClasses`, and `preferredFaculties`).
+
+## Environment Variables
+Copy `.env.example` to `.env` and set your Supabase project credentials:
+```env
+SUPABASE_URL=https://your-project-ref.supabase.co
+SUPABASE_PUBLISHABLE_KEY=sb_publishable_your_key_here
+```
 
 ## Local Development
 ```bash
 npm install
+npm run build
+npm test
 npm run dev
 ```
-The SSE endpoint will be available at `http://localhost:3000/sse`.
+The MCP endpoints will be available at `http://localhost:3000/mcp` and `http://localhost:3000/sse`.
 
-## Deploying to Vercel (Free)
-1. In this directory, run:
+## Deploying to Vercel
+1. Configure `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY` in your Vercel project environment variables.
+2. Deploy:
 ```bash
-vercel
+vercel --prod
 ```
-2. Once deployed, note your URL (e.g. `https://nsu-planner-mcp.vercel.app/sse`).
-3. Connect it in **Gemini Web (`gemini.google.com`)** under **Settings > Connected Apps / Extensions**.
+3. Connect `https://nsu-planner-mcp.vercel.app/mcp` (or `/sse`) in your MCP client.

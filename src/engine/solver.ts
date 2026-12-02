@@ -1,20 +1,39 @@
-import type { CourseRow, GenerationPreferences, GeneratedRoutine } from '../types/index.js'
-import { parseScheduleTime, overlap, DAY_NAMES, formatMinutes, timeToSlot } from './time.js'
+import type { CourseSection, GenerationPreferences, GeneratedRoutine, ParsedTime } from '../types/index.js'
+import { parseCourseTime, overlap, DAY_NAMES, formatMinutes, timeToSlot } from './time.js'
 
-export function computeFinalsPerDay(sections: CourseRow[]): {
+interface CandidateSection {
+  section: CourseSection
+  parsed: ParsedTime
+}
+
+function normalizeFacultyPrefs(
+  prefs?: Record<string, string[]>
+): Record<string, string[]> {
+  if (!prefs) return {}
+  const normalized: Record<string, string[]> = {}
+  for (const [course, faculties] of Object.entries(prefs)) {
+    normalized[course.trim().toUpperCase()] = faculties.map((f) => f.trim().toUpperCase())
+  }
+  return normalized
+}
+
+export function computeFinalsPerDay(items: Array<CourseSection | CandidateSection>): {
   maxFinalsOnAnyDay: number
   finalsExamSchedule: Record<string, { oddSlotExams: string[]; evenSlotExams: string[] }>
 } {
-  // Day group mapping:
-  // At NSU:
-  // ST courses hold exams on designated exam days for ST.
-  // MW courses hold exams on designated exam days for MW.
-  // Single days (R, A, F) have their own exam days.
-  // Within a day group, Odd slots (1, 3, 5) share an exam day and Even slots (2, 4, 6) share another exam day!
+  // Day group mapping at NSU:
+  // ST courses share exam days for ST; MW for MW; single days (R, A, F) have their own exam days.
+  // Within a day group, Odd slots (1, 3, 5) share an exam day and Even slots (2, 4, 6) share another.
   const groups: Record<string, { odd: string[]; even: string[] }> = {}
 
-  for (const s of sections) {
-    const parsed = parseScheduleTime(s.Time)
+  for (const item of items) {
+    const isCandidate = 'parsed' in item
+    const section = isCandidate ? item.section : item
+    const parsed = isCandidate ? item.parsed : parseCourseTime(item)
+
+    // Skip unscheduled / TBA sections
+    if (parsed.dayMask === 0 || parsed.s === 0) continue
+
     const slot = timeToSlot(parsed.s) // 1 = 8:00am, 2 = 9:40am, 3 = 11:20am, etc.
     const dayGroup = parsed.rawDays || 'OTHER'
 
@@ -22,7 +41,7 @@ export function computeFinalsPerDay(sections: CourseRow[]): {
       groups[dayGroup] = { odd: [], even: [] }
     }
 
-    const courseLabel = `${s.Course}.${s.Section} (Slot ${slot})`
+    const courseLabel = `${section.course}.${section.section} (Slot ${slot})`
     if (slot % 2 === 1) {
       groups[dayGroup].odd.push(courseLabel)
     } else {
@@ -48,112 +67,139 @@ export function computeFinalsPerDay(sections: CourseRow[]): {
   }
 }
 
-function buildTimetable(sections: CourseRow[]): Record<string, Array<{
-  course: string
-  section: string
-  faculty: string
-  start: string
-  end: string
-  room: string
-}>> {
-  const timetable: Record<string, Array<{
-    course: string
-    section: string
-    faculty: string
-    start: string
-    end: string
-    room: string
-  }>> = {}
+function buildTimetable(items: CandidateSection[]): GeneratedRoutine['timetable'] {
+  const internal: Record<
+    string,
+    Array<{
+      course: string
+      section: string
+      faculty: string
+      start: string
+      end: string
+      room: string
+      startMinutes: number
+    }>
+  > = {}
 
-  for (const s of sections) {
-    const parsed = parseScheduleTime(s.Time)
+  for (const { section, parsed } of items) {
+    if (parsed.days.length === 0 || parsed.s === 0) continue
+
     for (const d of parsed.days) {
       const dayName = DAY_NAMES[d] || d
-      if (!timetable[dayName]) timetable[dayName] = []
-      timetable[dayName].push({
-        course: s.Course,
-        section: String(s.Section),
-        faculty: s.Faculty || 'TBA',
+      if (!internal[dayName]) internal[dayName] = []
+      internal[dayName].push({
+        course: section.course,
+        section: section.section,
+        faculty: section.faculty || 'TBA',
         start: formatMinutes(parsed.s),
         end: formatMinutes(parsed.e),
-        room: s.Room || 'TBA',
+        room: section.room || 'TBA',
+        startMinutes: parsed.s,
       })
     }
   }
 
-  // Sort each day chronologically
-  for (const day of Object.keys(timetable)) {
-    timetable[day].sort((a, b) => a.start.localeCompare(b.start))
+  const timetable: GeneratedRoutine['timetable'] = {}
+  for (const [day, entries] of Object.entries(internal)) {
+    entries.sort((a, b) => a.startMinutes - b.startMinutes)
+    timetable[day] = entries.map(({ startMinutes: _ignored, ...rest }) => rest)
   }
 
   return timetable
 }
 
 export function solveRoutines(
-  coursesData: CourseRow[],
+  sectionsData: CourseSection[],
   targetCourseCodes: string[],
   preferences: GenerationPreferences = {}
 ): GeneratedRoutine[] {
-  // 1. Group sections by target course code
-  const courseCodeMap = new Map<string, CourseRow[]>()
+  // 1. Normalize and deduplicate target course codes preserving caller order
+  const uniqueTargetCodes: string[] = []
+  const seen = new Set<string>()
   for (const code of targetCourseCodes) {
     const normalized = code.trim().toUpperCase()
-    const matches = coursesData.filter(
-      (c) => c.Course.trim().toUpperCase() === normalized
-    )
-    if (matches.length > 0) {
-      courseCodeMap.set(normalized, matches)
+    if (normalized && !seen.has(normalized)) {
+      seen.add(normalized)
+      uniqueTargetCodes.push(normalized)
     }
   }
 
-  // If any target course has 0 sections found in the catalog, we cannot make a full routine
-  const availableTargetCodes = targetCourseCodes
-    .map((c) => c.trim().toUpperCase())
-    .filter((c) => courseCodeMap.has(c))
+  const orderIndex = new Map<string, number>()
+  uniqueTargetCodes.forEach((code, idx) => orderIndex.set(code, idx))
 
+  const courseCodeMap = new Map<string, CandidateSection[]>()
+  for (const sec of sectionsData) {
+    const code = sec.course.trim().toUpperCase()
+    if (!seen.has(code)) continue
+    let list = courseCodeMap.get(code)
+    if (!list) {
+      list = []
+      courseCodeMap.set(code, list)
+    }
+    list.push({ section: sec, parsed: parseCourseTime(sec) })
+  }
+
+  const availableTargetCodes = uniqueTargetCodes.filter((code) => courseCodeMap.has(code))
   if (availableTargetCodes.length === 0) {
     return []
   }
 
-  // Pre-filter sections based on hard preferences if desired
-  const sectionsPerCourse: CourseRow[][] = availableTargetCodes.map((code) => {
+  const facultyPrefs = normalizeFacultyPrefs(preferences.preferredFacultiesByCourse)
+
+  // Pre-filter candidate pools for each course
+  const candidatePools: CandidateSection[][] = []
+  for (const code of availableTargetCodes) {
     let pool = courseCodeMap.get(code)!
-    if (preferences.preferredFacultiesByCourse?.[code]?.length) {
-      const preferred = preferences.preferredFacultiesByCourse[code].map((f) => f.toUpperCase())
-      const filtered = pool.filter((c) => preferred.includes((c.Faculty || '').toUpperCase()))
-      if (filtered.length > 0) pool = filtered
+
+    if (preferences.hasSeatsOnly) {
+      pool = pool.filter((item) => item.section.seatsAvailable > 0)
     }
-    return pool
-  })
+
+    if (preferences.noEarlyClasses) {
+      pool = pool.filter((item) => !(item.parsed.s > 0 && item.parsed.s <= 8 * 60))
+    }
+
+    if (preferences.noLateClasses) {
+      // Exclude Slot 6 (04:20 PM) and later evening classes
+      pool = pool.filter((item) => item.parsed.s === 0 || item.parsed.s < 16 * 60 + 20)
+    }
+
+    const prefList = facultyPrefs[code]
+    if (prefList?.length) {
+      const preferred = pool.filter((item) =>
+        prefList.includes((item.section.faculty || '').toUpperCase())
+      )
+      if (preferred.length > 0) {
+        pool = preferred
+      }
+    }
+
+    if (pool.length === 0) {
+      return []
+    }
+
+    candidatePools.push(pool)
+  }
+
+  // MRV heuristic: search courses with fewest candidate sections first to fail fast
+  candidatePools.sort((a, b) => a.length - b.length)
 
   // 2. Combinatorial Backtracking to find non-conflicting schedules
-  const validCombinations: CourseRow[][] = []
+  const validCombinations: CandidateSection[][] = []
   const maxLimit = preferences.limit || 5
 
-  function backtrack(index: number, currentCombo: CourseRow[]) {
-    if (validCombinations.length >= 100) return // Cap search at 100 valid combos to rank
-    if (index === sectionsPerCourse.length) {
+  function backtrack(index: number, currentCombo: CandidateSection[]) {
+    if (validCombinations.length >= 250) return
+    if (index === candidatePools.length) {
       validCombinations.push([...currentCombo])
       return
     }
 
-    const currentCandidates = sectionsPerCourse[index]
+    const currentCandidates = candidatePools[index]
     for (const candidate of currentCandidates) {
-      const candParsed = parseScheduleTime(candidate.Time)
-
-      // Filter: no early morning classes
-      if (preferences.noEarlyClasses && candParsed.s <= 8 * 60) {
-        continue
-      }
-      // Filter: no late classes
-      if (preferences.noLateClasses && candParsed.e >= 18 * 60) {
-        continue
-      }
-
-      // Check conflict with already chosen courses
       let clash = false
       for (const chosen of currentCombo) {
-        if (overlap(candParsed, parseScheduleTime(chosen.Time))) {
+        if (overlap(candidate.parsed, chosen.parsed)) {
           clash = true
           break
         }
@@ -161,8 +207,7 @@ export function solveRoutines(
 
       if (!clash) {
         currentCombo.push(candidate)
-        
-        // Check partial finals limit constraint
+
         if (preferences.maxFinalsPerDay) {
           const finalsInfo = computeFinalsPerDay(currentCombo)
           if (finalsInfo.maxFinalsOnAnyDay > preferences.maxFinalsPerDay) {
@@ -185,28 +230,27 @@ export function solveRoutines(
     let totalFacultyMatches = 0
     let lateSlotPenalty = 0
 
-    for (const sec of combo) {
-      const parsed = parseScheduleTime(sec.Time)
+    for (const { section, parsed } of combo) {
       parsed.days.forEach((d) => daysSet.add(d))
 
       if (parsed.s >= 16 * 60) {
         lateSlotPenalty += 1
       }
 
-      const prefFaculty = preferences.preferredFacultiesByCourse?.[sec.Course.toUpperCase()]
-      if (prefFaculty?.includes(sec.Faculty?.toUpperCase() || '')) {
+      const prefFaculty = facultyPrefs[section.course.toUpperCase()]
+      if (prefFaculty?.includes((section.faculty || '').toUpperCase())) {
         totalFacultyMatches += 2
       }
     }
 
-    // Fewer days per week is usually favored (e.g. 2 days vs 4 days)
     const daysCount = daysSet.size
     let dayPenalty = 0
     if (preferences.maxDays && daysCount > preferences.maxDays) {
       dayPenalty += 10
     }
 
-    const score = 100 + (totalFacultyMatches * 10) - (daysCount * 5) - (lateSlotPenalty * 2) - dayPenalty
+    const score =
+      100 + totalFacultyMatches * 10 - daysCount * 5 - lateSlotPenalty * 2 - dayPenalty
 
     return {
       combo,
@@ -216,12 +260,17 @@ export function solveRoutines(
     }
   })
 
-  // Sort descending by score
   ranked.sort((a, b) => b.score - a.score)
 
-  // 4. Format top results
+  // 4. Format top results in caller's original course order
   return ranked.slice(0, maxLimit).map((item, idx) => {
-    const finalsInfo = computeFinalsPerDay(item.combo)
+    const orderedCombo = [...item.combo].sort(
+      (a, b) =>
+        (orderIndex.get(a.section.course.toUpperCase()) ?? 0) -
+        (orderIndex.get(b.section.course.toUpperCase()) ?? 0)
+    )
+    const finalsInfo = computeFinalsPerDay(orderedCombo)
+
     return {
       rank: idx + 1,
       score: item.score,
@@ -229,19 +278,17 @@ export function solveRoutines(
       uniqueDays: item.uniqueDays,
       maxFinalsOnAnyDay: finalsInfo.maxFinalsOnAnyDay,
       finalsExamSchedule: finalsInfo.finalsExamSchedule,
-      sections: item.combo.map((s) => {
-        const parsed = parseScheduleTime(s.Time)
-        return {
-          course: s.Course,
-          section: String(s.Section),
-          faculty: s.Faculty || 'TBA',
-          days: s.Days || parsed.rawDays,
-          time: s.Time,
-          room: s.Room || 'TBA',
-          slot: timeToSlot(parsed.s),
-        }
-      }),
-      timetable: buildTimetable(item.combo),
+      sections: orderedCombo.map(({ section, parsed }) => ({
+        course: section.course,
+        section: section.section,
+        faculty: section.faculty || 'TBA',
+        days: section.days || parsed.rawDays || 'TBA',
+        time: section.time,
+        room: section.room || 'TBA',
+        seatsAvailable: section.seatsAvailable,
+        slot: parsed.s > 0 ? timeToSlot(parsed.s) : 0,
+      })),
+      timetable: buildTimetable(orderedCombo),
     }
   })
 }

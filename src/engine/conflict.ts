@@ -1,5 +1,5 @@
-import type { CourseRow, ParsedTime } from '../types/index.js'
-import { parseScheduleTime, overlap, DAY_NAMES } from './time.js'
+import type { CourseSection, ParsedTime } from '../types/index.js'
+import { parseCourseTime, overlap, DAY_NAMES } from './time.js'
 
 export interface ConflictDetail {
   hasConflict: boolean
@@ -15,10 +15,10 @@ export interface ConflictDetail {
   }>
 }
 
-export function checkSectionsForConflicts(sections: CourseRow[]): ConflictDetail {
-  const parsedTimes: Array<{ row: CourseRow; parsed: ParsedTime }> = sections.map((row) => ({
+export function checkSectionsForConflicts(sections: CourseSection[]): ConflictDetail {
+  const parsedTimes: Array<{ row: CourseSection; parsed: ParsedTime }> = sections.map((row) => ({
     row,
-    parsed: parseScheduleTime(row.Time),
+    parsed: parseCourseTime(row),
   }))
 
   const conflicts: ConflictDetail['conflicts'] = []
@@ -33,14 +33,14 @@ export function checkSectionsForConflicts(sections: CourseRow[]): ConflictDetail
         const overlappingDays = sharedDayChars.map((d) => DAY_NAMES[d] || d)
 
         conflicts.push({
-          courseA: a.row.Course,
-          sectionA: String(a.row.Section),
-          timeA: a.row.Time,
-          courseB: b.row.Course,
-          sectionB: String(b.row.Section),
-          timeB: b.row.Time,
+          courseA: a.row.course,
+          sectionA: a.row.section,
+          timeA: a.row.time,
+          courseB: b.row.course,
+          sectionB: b.row.section,
+          timeB: b.row.time,
           overlappingDays,
-          reason: `Time clash between ${a.row.Course} Sec ${a.row.Section} and ${b.row.Course} Sec ${b.row.Section} on ${overlappingDays.join(', ')}`,
+          reason: `Time clash between ${a.row.course} Sec ${a.row.section} and ${b.row.course} Sec ${b.row.section} on ${overlappingDays.join(', ')}`,
         })
       }
     }

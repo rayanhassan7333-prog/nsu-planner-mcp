@@ -1,18 +1,26 @@
 import path from 'path'
-import express from 'express'
+import express, { type Response } from 'express'
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { createPlannerMcpServer } from './server.js'
-import { listAvailableSemesters, getCoursesForSemester } from './data/index.js'
-import { checkSectionsForConflicts } from './engine/conflict.js'
-import { solveRoutines } from './engine/solver.js'
-import type { CourseRow } from './types/index.js'
+import { createPlannerService, UnknownSemesterError } from './services/planner.js'
 
 const app = express()
 const port = process.env.PORT || 3000
+const planner = createPlannerService()
 
 // In serverless instances, keep a session registry for SSE
 const sseTransports = new Map<string, SSEServerTransport>()
+
+function handleRouteError(res: Response, error: unknown): void {
+  if (error instanceof UnknownSemesterError) {
+    res.status(400).json({ error: error.message })
+    return
+  }
+  console.error('API route error:', error)
+  const message = error instanceof Error ? error.message : 'Internal server error'
+  res.status(500).json({ error: message })
+}
 
 // Standard middleware
 app.use((_req, res, next) => {
@@ -33,6 +41,7 @@ app.get('/', (_req, res) => {
     status: 'online',
     server: 'nsu-course-planner-mcp',
     version: '1.0.0',
+    dataSource: 'supabase',
     protocols: ['streamable-http', 'sse', 'rest-openapi'],
     endpoints: {
       mcp: '/mcp (Streamable HTTP)',
@@ -51,83 +60,79 @@ app.get('/', (_req, res) => {
 // ==========================================
 
 // 1. Semesters
-app.get('/api/semesters', (_req, res) => {
-  res.json(listAvailableSemesters())
+app.get('/api/semesters', async (_req, res) => {
+  try {
+    res.json(await planner.listSemesters())
+  } catch (error) {
+    handleRouteError(res, error)
+  }
 })
 
 // 2. Search courses
-app.get('/api/search', (req, res) => {
-  const semester = req.query.semester as string | undefined
-  const query = req.query.query as string | undefined
-  const faculty = req.query.faculty as string | undefined
-  const days = req.query.days as string | undefined
-  const hasSeatsOnly = req.query.hasSeatsOnly === 'true'
+app.get('/api/search', async (req, res) => {
+  try {
+    const rawLimit = req.query.limit ? Number(req.query.limit) : undefined
+    const limit = rawLimit !== undefined && Number.isFinite(rawLimit) ? rawLimit : undefined
 
-  const { semester: semName, courses } = getCoursesForSemester(semester)
-  let results = courses
-  if (query) {
-    const q = query.toUpperCase().trim()
-    results = results.filter((c) => c.Course.toUpperCase().includes(q))
+    const result = await planner.searchCourses({
+      semester: req.query.semester as string | undefined,
+      query: req.query.query as string | undefined,
+      faculty: req.query.faculty as string | undefined,
+      days: req.query.days as string | undefined,
+      hasSeatsOnly: req.query.hasSeatsOnly === 'true',
+      relevantOnly: req.query.relevantOnly === 'true',
+      limit,
+    })
+    res.json(result)
+  } catch (error) {
+    handleRouteError(res, error)
   }
-  if (faculty) {
-    const f = faculty.toUpperCase().trim()
-    results = results.filter((c) => (c.Faculty || '').toUpperCase().includes(f))
-  }
-  if (days) {
-    const d = days.toUpperCase().trim()
-    results = results.filter((c) => (c.Time || '').toUpperCase().includes(d))
-  }
-  if (hasSeatsOnly) {
-    results = results.filter((c) => Number(c['Seats Available'] || 0) > 0)
-  }
-  res.json({ semester: semName, count: results.length, results: results.slice(0, 50) })
 })
 
 // 3. Conflict detection
-app.post('/api/conflicts', (req, res) => {
-  const { sections, semester } = req.body || {}
-  const { semester: semName, courses } = getCoursesForSemester(semester)
-  const foundSections: CourseRow[] = []
-  const missing: string[] = []
-
-  for (const item of sections || []) {
-    const match = courses.find(
-      (c) =>
-        c.Course.toUpperCase() === (item.course || '').toUpperCase() &&
-        String(c.Section) === String(item.section)
-    )
-    if (match) foundSections.push(match)
-    else missing.push(`${item.course} Section ${item.section}`)
+app.post('/api/conflicts', async (req, res) => {
+  try {
+    const { sections, semester } = req.body || {}
+    const report = await planner.checkConflicts({
+      sections: Array.isArray(sections) ? sections : [],
+      semester,
+    })
+    res.json(report)
+  } catch (error) {
+    handleRouteError(res, error)
   }
-
-  const report = checkSectionsForConflicts(foundSections)
-  res.json({
-    semester: semName,
-    checkedSectionsCount: foundSections.length,
-    missingFromCatalog: missing,
-    hasConflict: report.hasConflict,
-    conflicts: report.conflicts,
-  })
 })
 
 // 4. Routine generation
-app.post('/api/generate', (req, res) => {
-  const { courses: targetCourses, maxDays, maxFinalsPerDay, noEarlyClasses, noLateClasses, preferredFaculties, semester, limit } = req.body || {}
-  const { semester: semName, courses } = getCoursesForSemester(semester)
-  const routines = solveRoutines(courses, targetCourses || [], {
-    maxDays: (maxDays as 2 | 3 | 4 | null) || null,
-    maxFinalsPerDay: maxFinalsPerDay || null,
-    noEarlyClasses,
-    noLateClasses,
-    preferredFacultiesByCourse: preferredFaculties,
-    limit: limit || 3,
-  })
-  res.json({
-    semester: semName,
-    targetCourses: targetCourses || [],
-    foundRoutinesCount: routines.length,
-    routines,
-  })
+app.post('/api/generate', async (req, res) => {
+  try {
+    const {
+      courses: targetCourses,
+      maxDays,
+      maxFinalsPerDay,
+      noEarlyClasses,
+      noLateClasses,
+      hasSeatsOnly,
+      preferredFaculties,
+      semester,
+      limit,
+    } = req.body || {}
+
+    const result = await planner.generateRoutines({
+      courses: Array.isArray(targetCourses) ? targetCourses : [],
+      maxDays,
+      maxFinalsPerDay,
+      noEarlyClasses,
+      noLateClasses,
+      hasSeatsOnly,
+      preferredFaculties,
+      semester,
+      limit,
+    })
+    res.json(result)
+  } catch (error) {
+    handleRouteError(res, error)
+  }
 })
 
 // 5. OpenAPI JSON specification for ChatGPT Actions
@@ -136,7 +141,8 @@ app.get('/api/openapi.json', (_req, res) => {
     openapi: '3.1.0',
     info: {
       title: 'NSU Advising Planner API',
-      description: 'Course catalog, clash detection, and routine generation API for North South University (NSU).',
+      description:
+        'Course catalog, clash detection, and routine generation API for North South University (NSU).',
       version: '1.0.0',
     },
     servers: [
@@ -159,13 +165,50 @@ app.get('/api/openapi.json', (_req, res) => {
       '/api/search': {
         get: {
           operationId: 'searchCourses',
-          summary: 'Search course catalog by course code, faculty, days, or seats',
+          summary: 'Search course catalog by course code, faculty, days, seats, or curriculum relevance',
           parameters: [
-            { name: 'query', in: 'query', schema: { type: 'string' }, description: 'Course code query, e.g. CSE115' },
-            { name: 'faculty', in: 'query', schema: { type: 'string' }, description: 'Faculty initial, e.g. TBZ' },
-            { name: 'days', in: 'query', schema: { type: 'string' }, description: 'Days filter, e.g. ST or MW' },
-            { name: 'hasSeatsOnly', in: 'query', schema: { type: 'boolean' }, description: 'Only sections with seats > 0' },
-            { name: 'semester', in: 'query', schema: { type: 'string' }, description: 'Semester ID (defaults to active)' },
+            {
+              name: 'query',
+              in: 'query',
+              schema: { type: 'string' },
+              description: 'Course code query, e.g. CSE115',
+            },
+            {
+              name: 'faculty',
+              in: 'query',
+              schema: { type: 'string' },
+              description: 'Faculty initial, e.g. TBZ',
+            },
+            {
+              name: 'days',
+              in: 'query',
+              schema: { type: 'string' },
+              description: 'Days filter, e.g. ST or MW',
+            },
+            {
+              name: 'hasSeatsOnly',
+              in: 'query',
+              schema: { type: 'boolean' },
+              description: 'Only sections with seats > 0',
+            },
+            {
+              name: 'relevantOnly',
+              in: 'query',
+              schema: { type: 'boolean' },
+              description: 'Only courses flagged as relevant to your curriculum',
+            },
+            {
+              name: 'semester',
+              in: 'query',
+              schema: { type: 'string' },
+              description: 'Semester ID (defaults to active)',
+            },
+            {
+              name: 'limit',
+              in: 'query',
+              schema: { type: 'integer' },
+              description: 'Maximum sections to return (default 50, max 100)',
+            },
           ],
           responses: {
             '200': {
@@ -226,9 +269,34 @@ app.get('/api/openapi.json', (_req, res) => {
                       items: { type: 'string' },
                       description: 'List of target course codes, e.g. ["CSE115", "MAT116"]',
                     },
-                    maxDays: { type: 'integer', description: 'Preferred days per week (2, 3, or 4)' },
-                    noEarlyClasses: { type: 'boolean', description: 'Avoid 8:00 AM classes' },
-                    noLateClasses: { type: 'boolean', description: 'Avoid evening classes after 4:20 PM' },
+                    maxDays: {
+                      type: 'integer',
+                      description: 'Preferred days per week (2, 3, or 4)',
+                    },
+                    maxFinalsPerDay: {
+                      type: 'integer',
+                      description: 'Max final exams allowed on the same exam day',
+                    },
+                    noEarlyClasses: {
+                      type: 'boolean',
+                      description: 'Avoid 8:00 AM classes',
+                    },
+                    noLateClasses: {
+                      type: 'boolean',
+                      description: 'Avoid evening classes (4:20 PM and later)',
+                    },
+                    hasSeatsOnly: {
+                      type: 'boolean',
+                      description: 'Only consider sections with seats available > 0',
+                    },
+                    preferredFaculties: {
+                      type: 'object',
+                      additionalProperties: {
+                        type: 'array',
+                        items: { type: 'string' },
+                      },
+                      description: 'Course-specific preferred faculty initials',
+                    },
                     semester: { type: 'string', description: 'Semester ID' },
                     limit: { type: 'integer', description: 'Number of routines to return' },
                   },

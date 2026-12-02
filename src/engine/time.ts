@@ -1,4 +1,4 @@
-import type { ParsedTime } from '../types/index.js'
+import type { CourseSection, ParsedTime } from '../types/index.js'
 
 export const DAY_BITS: Record<string, number> = {
   S: 1,  // Sunday
@@ -43,6 +43,44 @@ const EMPTY_PARSED_TIME: ParsedTime = Object.freeze({
   dayMask: 0,
 })
 
+/**
+ * Parse NSU day-code string (e.g. "ST", "MW", "RA") into day letters and bitmask.
+ * Explicitly treats "TBA" as unscheduled (empty days, dayMask = 0).
+ */
+export function parseDays(rawDaysInput?: string | null): {
+  days: string[]
+  rawDays: string
+  dayMask: number
+} {
+  const raw = (rawDaysInput || '').trim().toUpperCase()
+  if (!raw || raw === 'TBA') {
+    return { days: [], rawDays: raw, dayMask: 0 }
+  }
+
+  const days: string[] = []
+  let dayMask = 0
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]
+    const bit = DAY_BITS[ch]
+    if (bit) {
+      days.push(ch)
+      dayMask |= bit
+    }
+  }
+
+  return { days, rawDays: raw, dayMask }
+}
+
+/**
+ * Convert Postgres TIME string ("HH:MM:SS" or "HH:MM") into minutes since midnight.
+ */
+export function parseTime24ToMinutes(hhmmss?: string | null): number {
+  if (!hhmmss) return 0
+  const match = hhmmss.trim().match(/^(\d{1,2}):(\d{2})(?::\d{2})?$/)
+  if (!match) return 0
+  return Number(match[1]) * 60 + Number(match[2])
+}
+
 export function parseTimeToMinutes(input: string): number {
   if (!input) return 0
   const cached = timeToMinutesCache.get(input)
@@ -67,18 +105,23 @@ export function parseTimeToMinutes(input: string): number {
 
 export function parseScheduleTime(value: string | undefined): ParsedTime {
   if (!value) return EMPTY_PARSED_TIME
-  const cached = scheduleTimeCache.get(value)
+  const trimmed = value.trim()
+  if (!trimmed || trimmed.toUpperCase() === 'TBA' || trimmed.toUpperCase().startsWith('TBA ')) {
+    return EMPTY_PARSED_TIME
+  }
+
+  const cached = scheduleTimeCache.get(trimmed)
   if (cached) return cached
 
-  const match = value.match(/^(\S+)\s+(.+)$/)
+  const match = trimmed.match(/^(\S+)\s+(.+)$/)
   if (!match) {
-    scheduleTimeCache.set(value, EMPTY_PARSED_TIME)
+    scheduleTimeCache.set(trimmed, EMPTY_PARSED_TIME)
     return EMPTY_PARSED_TIME
   }
 
   // If the 'day' portion looks like a time (e.g., '11:20'), treat the whole string as time-only
   if (/^\d+:\d+$/.test(match[1])) {
-    const times = value.split('-').map((part) => part.trim())
+    const times = trimmed.split('-').map((part) => part.trim())
     const start = times[0] ?? ''
     const end = times[1] ?? ''
     const result: ParsedTime = {
@@ -90,19 +133,14 @@ export function parseScheduleTime(value: string | undefined): ParsedTime {
       es: end || '',
       dayMask: 0,
     }
-    scheduleTimeCache.set(value, result)
+    scheduleTimeCache.set(trimmed, result)
     return result
   }
 
-  const rawDays = match[1].toUpperCase()
+  const { days, rawDays, dayMask } = parseDays(match[1])
   const times = match[2].split('-').map((part) => part.trim())
   const start = times[0] ?? ''
   const end = times[1] ?? ''
-  const days = rawDays.split('')
-  let dayMask = 0
-  for (let i = 0; i < days.length; i++) {
-    dayMask |= DAY_BITS[days[i]] || 0
-  }
 
   const result: ParsedTime = {
     days,
@@ -114,8 +152,32 @@ export function parseScheduleTime(value: string | undefined): ParsedTime {
     dayMask,
   }
 
-  scheduleTimeCache.set(value, result)
+  scheduleTimeCache.set(trimmed, result)
   return result
+}
+
+/**
+ * Parse schedule timing for a CourseSection, preferring pre-parsed SQL startTime/endTime
+ * columns and falling back to string parsing only when SQL times are unavailable (e.g. TBA).
+ */
+export function parseCourseTime(
+  section: Pick<CourseSection, 'days' | 'startTime' | 'endTime' | 'time'>
+): ParsedTime {
+  if (section.startTime && section.endTime) {
+    const { days, rawDays, dayMask } = parseDays(section.days)
+    const s = parseTime24ToMinutes(section.startTime)
+    const e = parseTime24ToMinutes(section.endTime)
+    return {
+      days,
+      rawDays,
+      s,
+      e,
+      ss: formatMinutes(s),
+      es: formatMinutes(e),
+      dayMask,
+    }
+  }
+  return parseScheduleTime(section.time)
 }
 
 export function overlap(a: ParsedTime, b: ParsedTime): boolean {
@@ -148,4 +210,3 @@ export function timeToSlot(mins: number): number {
   })
   return best + 1 // 1-indexed slot number (Slot 1: 8:00 AM, Slot 2: 9:40 AM, etc.)
 }
-
